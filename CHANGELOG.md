@@ -2,6 +2,32 @@
 
 All notable changes to openset-llm. Dates are YYYY-MM-DD.
 
+## Unreleased
+
+Apple Silicon (M-series Macs, arm64 macOS).
+
+Added
+
+- `install.sh` builds a Metal engine on an Apple Silicon Mac and runs the whole flow there: SoC and macOS version,
+  unified memory instead of `/proc/meminfo`, Xcode Command Line Tools and the Metal compiler as prerequisites, cmake and
+  ninja from PyPI when Homebrew is absent, `.dylib` packaging next to `llama-server`, and a `.metal` marker so an engine
+  from another machine (a Linux VM image, an old CPU-only build) is rebuilt instead of being mistaken for a working one.
+  `./install.sh --check` says what the machine gets; Intel Macs are refused with an explanation; `--prebuilt` stays
+  x86-64 Linux. The 27B model runs on the GPU in ~4.3 GB of unified memory.
+- `serve` follows the build it finds: with a Metal engine it puts every layer on the GPU (`-ngl 99`), defaults to a 16k
+  context (4k stays the default on the 8 GB x86 target), skips the x86-only guard rails (AVX-512 feature checks,
+  the 8 GB memory arithmetic, the speculation rules) and reports the flags only the x86 kernels act on (`--kv8`,
+  `--kv6`, `--kv5`, `--fl128`) instead of passing KV types a Metal build cannot run. Speculation is off there by default
+  (its MTP head and draft cycle are tuned for the x86 kernels); `--spec` turns it on. `DYLD_LIBRARY_PATH` is set so a
+  copied-out binary finds its `.dylib` files.
+- `start` opens the chat page with `open` on macOS. `get.sh` explains that there is no prebuilt engine for macOS and
+  points at the source install (the Metal engine is built on the machine).
+- [README](README.md#apple-silicon-m1-m5): an Apple Silicon section, the CPU table row, the memory budget for the Metal
+  build, and the difference from the x86 path (speculation, `--multi`, resume and the 256-bit / AVX-512 kernels are
+  CPU-side and are not used on the GPU).
+- `tests/test_apple_silicon.py`: fakes a Mac (uname/sysctl/xcrun/sw_vers and the build tools) and checks the path
+  check, the Metal build flags, the refusal messages, the `.metal` marker, and the flags `serve` produces there.
+
 ## 0.3.5 (2026-11-30)
 
 Fixes from contributors. Speed, the engine and the model file are unchanged.

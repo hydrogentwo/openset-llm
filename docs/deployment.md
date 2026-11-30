@@ -1,4 +1,4 @@
-# Running openset-llm in WSL2 and with systemd
+# Running openset-llm in WSL2, with systemd (Linux) or with launchd (macOS)
 
 ## Windows (WSL2): make sure WSL2 has at least 8 GB of RAM
 
@@ -55,6 +55,38 @@ Enable and start it:
 systemctl --user daemon-reload
 systemctl --user enable --now openset-llm
 systemctl --user status openset-llm
+```
+
+---
+
+## macOS: keep it running with `launchd`
+
+After one `./install.sh` on an Apple Silicon Mac, this starts the server at login and restarts it if it exits. Replace
+`/path/to/openset-llm` with your clone path; the log goes to `~/Library/Logs/openset-llm.log`.
+
+```sh
+mkdir -p ~/Library/LaunchAgents
+cat > ~/Library/LaunchAgents/dev.openset.llm.plist <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.openset.llm</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/path/to/openset-llm/serve</string>
+    <string>--no-webui</string>
+    <string>--port</string><string>8080</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/YOURNAME/Library/Logs/openset-llm.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOURNAME/Library/Logs/openset-llm.log</string>
+</dict>
+</plist>
+PLIST
+launchctl load ~/Library/LaunchAgents/dev.openset.llm.plist
 ```
 
 Check health and logs:

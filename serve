@@ -20,11 +20,19 @@
 #   ./serve --spec-adapt          # EXPERIMENTAL: adaptive draft depth (--spec-depth N; default 3, 5 on >= 12 GB RAM)
 #   ./serve -- <extra llama-server flags>
 #
+# Apple Silicon: when the engine was built for macOS (install.sh --metal, or ./start on a Mac), the model runs on the GPU
+# through Metal, every layer on it. --threads then only sizes the CPU side, --kv8 / --kv6 / --kv5 / --fl128 --spec-adapt
+# are x86 (AVX-512) options and are reported and ignored, --ctx defaults to 16384, and the x86 8 GB guard rails are off.
+#   ./serve -- --no-mmproj         # any llama-server flag still goes after --
+#
 # Defaults are the fastest settings.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${OPENSET_LLM_HOME:-$HOME/.openset-llm}
-HOST=127.0.0.1; PORT=8080; CTX=; THREADS=$(nproc); SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1
+HOST=127.0.0.1; PORT=8080; CTX=; THREADS=$(nproc 2>/dev/null || sysctl -n hw.ncpu); SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1
+# Apple Silicon: the CPU kernels in kernels/ are x86-only; that build serves the model through Metal, so the CPU-side
+# guard rails below (AVX-512 feature checks, 8 GB memory arithmetic, speculation rules) do not describe it.
+GPU=0; [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] && GPU=1
 while [ $# -gt 0 ]; do
   case $1 in
     --host|--port|--ctx|--threads|--multi|--spec-depth) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;;&
@@ -45,13 +53,15 @@ while [ $# -gt 0 ]; do
     --no-resume) RESUME=0 ;;
     --no-webui) WEBUI=0 ;;
     --) shift; EXTRA=("$@"); break ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (pass llama-server flags after --)" >&2; exit 2 ;;
   esac
   shift
 done
 BIN=$PREFIX/bin; MODEL=$PREFIX/models/model.gguf
 [ -x "$BIN/llama-server" ] && [ -f "$MODEL" ] || { echo "not installed: run ./install.sh first" >&2; exit 1; }
+# the engine says which build it is: .metal is written by install.sh on macOS
+[ -f "$BIN/.metal" ] && GPU=1 || GPU=0
 [ -f "$PREFIX/models/no-mtp" ] && SPEC=0
 case $MULTI in ''|*[!0-9]*) echo "--multi takes a number of streams (2-8)" >&2; exit 2 ;; esac
 for v in "$PORT" "$THREADS" ${CTX:+"$CTX"} ${DEPTH:+"$DEPTH"}; do
@@ -94,24 +104,39 @@ if [ "$MULTI" -ge 2 ]; then
     echo "warning: $MULTI streams x $CTX tokens = $CTX_TOTAL > 8192 total; measured safe on 8 GB: 4 x 2048, 6 x 1024" >&2
   fi
 else
-  NP=1; CTX=${CTX:-4096}; CTX_TOTAL=$CTX
-  if [ "$CTX" -gt 8192 ] && [ "$KV8" = 0 ] && [ "$KVQ" = 0 ]; then
+  # on the GPU the KV cache lives in 16 GB of unified memory with the model (~4.3 GB), and attention runs on the GPU:
+  # 16k is the default there (4k stays the default on the 8 GB x86 target)
+  NP=1; CTX=${CTX:-$([ "$GPU" = 1 ] && echo 16384 || echo 4096)}; CTX_TOTAL=$CTX
+  if [ "$GPU" = 0 ] && [ "$CTX" -gt 8192 ] && [ "$KV8" = 0 ] && [ "$KVQ" = 0 ]; then
     echo "warning: --ctx $CTX > 8192. On an 8 GB machine the KV cache and recurrent-state checkpoints can push the" >&2
     echo "         server past RAM; 8192 is the measured-safe limit there (--kv8, --kv6 or --kv5 go further)." >&2
   fi
 fi
-args=(-m "$MODEL" -t "$THREADS" -c "$CTX_TOTAL" -ub 256 -np "$NP"
-      --cache-ram 0 --ctx-checkpoints "$CKPT"   # the default 8 GiB host prompt cache would OOM an 8 GB box
-      --reasoning "$THINK" --host "$HOST" --port "$PORT")
+if [ "$GPU" = 1 ]; then
+  # Metal: every layer on the GPU (the default), the CPU keeps the sampling and the HTTP server. -ub 256 is the 8 GB
+  # x86 tuning; the GPU is happier with a full 512-row batch when it reads a prompt.
+  args=(-m "$MODEL" -c "$CTX_TOTAL" -ub 512 -np "$NP" -ngl 99
+        --cache-ram 0 --ctx-checkpoints "$CKPT"
+        --reasoning "$THINK" --host "$HOST" --port "$PORT")
+else
+  args=(-m "$MODEL" -t "$THREADS" -c "$CTX_TOTAL" -ub 256 -np "$NP"
+        --cache-ram 0 --ctx-checkpoints "$CKPT"   # the default 8 GiB host prompt cache would OOM an 8 GB box
+        --reasoning "$THINK" --host "$HOST" --port "$PORT")
+fi
 [ "$WEBUI" = 0 ] && args+=(--no-webui)
 ALIAS=openset-llm   # the model id the API reports (instead of the model file's path); your own --alias after -- wins
 for a in "${EXTRA[@]}"; do case $a in -a|--alias) ALIAS= ;; esac; done
 [ -n "$ALIAS" ] && args+=(--alias "$ALIAS")
 SPECNAME=off
 # RAM for the guard rails below: MemTotal, or the container's memory limit when that is lower (Docker and other container hosts
-# report the host's MemTotal; install.sh already checks the cgroup the same way)
-MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-if [ -r /sys/fs/cgroup/memory.max ] && [ "$(cat /sys/fs/cgroup/memory.max)" != max ]; then
+# report the host's MemTotal; install.sh already checks the cgroup the same way). On macOS the model and the KV cache
+# live in unified memory that Metal maps, and macOS warns rather than OOM-kills, so the guard rails are skipped.
+if [ "$GPU" = 1 ]; then
+  MEM_KB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1024 ))
+else
+  MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+fi
+if [ "$GPU" = 0 ] && [ -r /sys/fs/cgroup/memory.max ] && [ "$(cat /sys/fs/cgroup/memory.max)" != max ]; then
   lim_kb=$(( $(cat /sys/fs/cgroup/memory.max) / 1024 )); [ "$lim_kb" -lt "$MEM_KB" ] && MEM_KB=$lim_kb
 fi
 if [ "$RESUME" = 1 ]; then
@@ -129,7 +154,13 @@ fi
 # 1.2-1.4x plain decoding on code, JSON, maths and tool calls, 0.9-1.0x on prose, translation and summaries (3 tokens
 # ahead: 0.8-0.85x there). So it stays off unless --spec asks for it, and --spec drafts 2 tokens ahead on these CPUs.
 # With AVX-512 VNNI but no VBMI it still helps (7.8 vs 6.6 tok/s), so it stays on.
-if [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ]; then
+if [ "$GPU" = 1 ] && [ "$SPEC" = 1 ] && [ "$SPEC_FORCE" = 0 ]; then
+  # The MTP draft head is grafted for the CPU kernels and its draft cycle is measured there; on the GPU an unverified
+  # draft path should not be the default, so serve runs the plain (faster-tested) decode. --spec asks for it explicitly.
+  echo "note: speculation is off on the Metal build (the draft head and its cycle are tuned for the x86 kernels); --spec tries it" >&2
+  SPEC=0
+fi
+if [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ] && [ "$GPU" = 0 ]; then
   case " $(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2) " in
     *" avx512_vnni "*) ;;
     *) if [ "$SPEC_FORCE" = 0 ]; then
@@ -141,6 +172,12 @@ if [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ]; then
   esac
 fi
 [ "$KV8" = 1 ] && [ "$KVQ" != 0 ] && { echo "choose one of --kv8, --kv6, --kv5" >&2; exit 2; }
+if [ "$GPU" = 1 ] && { [ "$KV8" = 1 ] || [ "$KVQ" != 0 ] || [ "$FL128" = 1 ]; }; then
+  # q8_K / kv5 / kv6 rows and the FL128 kernel are read by our AVX-512 attention and ternary kernels, which are not in
+  # a Metal build: the flags would reach llama-server as types it cannot run on the GPU
+  echo "note: --kv8, --kv6, --kv5 and --fl128 are x86 (AVX-512) options; on the Metal build the attention cache is f16 (the default)" >&2
+  KV8=0; KVQ=0; FL128=0
+fi
 if [ "$KVQ" != 0 ]; then
   # the 6- / 5-bit rows are read by the AVX-512 attention kernel only; the int8 cache (--kv8) also runs without it
   case " $(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2) " in
@@ -158,7 +195,7 @@ fi
 [ "$KVQ" != 0 ] && args+=(-ctk "kv$KVQ" -ctv "kv$KVQ")   # patch 0009 (kvq.h): 6- / 5-bit rows, 38 % / 32 % of the f16 cache
 # measured on 8 GB. kv6 at a full 16k context pages (5.8-6.7 tok/s, slower than plain decoding); it holds to 14k, kv5 to 16k
 SPEC_CTX_MAX=4096; [ "$KV8" = 1 ] && SPEC_CTX_MAX=8192; [ "$KVQ" = 6 ] && SPEC_CTX_MAX=12288; [ "$KVQ" = 5 ] && SPEC_CTX_MAX=16384
-if [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ] && [ "$SPEC_FORCE" = 0 ] && \
+if [ "$GPU" = 0 ] && [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ] && [ "$SPEC_FORCE" = 0 ] && \
    [ "$CTX" -gt "$SPEC_CTX_MAX" ] && \
    [ "$MEM_KB" -lt 12000000 ]; then
   # with patch 0008 the verify batch is fast at any depth (16 GB: MTP 1.6-1.7x plain at 4k-32k), but on 8 GB the draft
@@ -195,17 +232,25 @@ if [ "$SPEC" = 1 ]; then
     IDS=$HERE/data/x1-draft-ids.txt
     [ -f "$IDS" ] || IDS=$PREFIX/x1-draft-ids.txt
     if [ -f "$IDS" ]; then
-      export GGML_X1=${GGML_X1:-109} LLAMA_ARG_REPACK=${LLAMA_ARG_REPACK:-0} X1_MTP_ANCHOR_ONLY=${X1_MTP_ANCHOR_ONLY:-1} \
-             X1_DRAFT_VOCAB=${X1_DRAFT_VOCAB:-65536} X1_DRAFT_IDS=${X1_DRAFT_IDS:-$IDS} X1_Q6_AS_Q4=${X1_Q6_AS_Q4:-1} \
-             X1_DRAFT_FALLBACK=${X1_DRAFT_FALLBACK:-0.2}
+      # X1 is a set of AVX-512 graph fusions: in a Metal build GGML_X1 would only switch on the draft-vocabulary
+      # selection (X1_DRAFT_*), which prunes the draft head to 65k tokens for the CPU kernels; on the GPU the head is
+      # read once per step anyway, so it is left whole (exact same replies, no CPU-only path)
+      if [ "$GPU" = 0 ]; then
+        export GGML_X1=${GGML_X1:-109} LLAMA_ARG_REPACK=${LLAMA_ARG_REPACK:-0} X1_MTP_ANCHOR_ONLY=${X1_MTP_ANCHOR_ONLY:-1}
+        export X1_DRAFT_VOCAB=${X1_DRAFT_VOCAB:-65536} X1_DRAFT_IDS=${X1_DRAFT_IDS:-$IDS} X1_Q6_AS_Q4=${X1_Q6_AS_Q4:-1}
+        export X1_DRAFT_FALLBACK=${X1_DRAFT_FALLBACK:-0.2}
+      fi
       [ "$ADAPT" = 1 ] && SPECNAME="adaptive" || SPECNAME="on"
     else
       echo "note: a data file in data/ was not found; using the lower-memory speculation mode (same outputs)" >&2
     fi
   fi
 fi
+# bring the engine's own .dylib files (Metal, ggml-base) next to it on the loader's search path; the binary already
+# refers to them through @loader_path, this only helps a copied-out binary
+[ "$GPU" = 1 ] && export DYLD_LIBRARY_PATH="$BIN${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 SHOW=$HOST; [ "$HOST" = 0.0.0.0 ] && SHOW=127.0.0.1
 [ "$WEBUI" = 1 ] && echo "chat: open http://$SHOW:$PORT in a browser (the page answers once the model has loaded)" >&2
-echo "serving on http://$HOST:$PORT/v1 (speculation: $SPECNAME, streams: $NP, ctx: $CTX_TOTAL, thinking: $THINK, resume: $([ "$RESUME" = 0 ] && echo off || { [ "$RESUME_MODE" = prefix ] && echo "on (shared prefix)" || echo on; }))" >&2
+echo "serving on http://$HOST:$PORT/v1 (speculation: $SPECNAME, streams: $NP, ctx: $CTX_TOTAL, thinking: $THINK, resume: $([ "$RESUME" = 0 ] && echo off || { [ "$RESUME_MODE" = prefix ] && echo "on (shared prefix)" || echo on; })$([ "$GPU" = 1 ] && echo ", GPU: Metal"))" >&2
 exec "$BIN/llama-server" "${args[@]}" "${EXTRA[@]}"

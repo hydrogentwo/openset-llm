@@ -162,7 +162,8 @@ class GetScript(unittest.TestCase):
 
     def test_unsupported_machines_are_told_to_build_from_source(self):
         self.release()
-        for extra, message in (({'FAKE_ARCH': 'aarch64'}, 'x86-64 only'), ({'FAKE_OS': 'Darwin'}, 'for Linux'),
+        for extra, message in (({'FAKE_ARCH': 'aarch64'}, 'x86-64 only'), ({'FAKE_OS': 'Darwin'}, 'no prebuilt engine for macOS'),
+                               ({'FAKE_OS': 'FreeBSD'}, 'for Linux'),
                                ({'FAKE_GLIBC': '2.31'}, 'older than'), ({'FAKE_GLIBC': '2.9'}, 'older than')):
             with self.subTest(extra=extra):
                 result = self.get(**extra)

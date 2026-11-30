@@ -26,7 +26,13 @@ main() {
   die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
   from_source="Build it from source instead: git clone $repo && cd openset-llm && ./start"
 
-  [ "$(uname -s)" = Linux ] || die "this installer is for Linux (on Windows, run it inside WSL2). $from_source"
+  case $(uname -s) in
+    Darwin) die "there is no prebuilt engine for macOS: the Apple Silicon (M-series) build is made on your Mac, because
+       it links against the Metal compiler and the macOS SDK. $from_source  (on Apple Silicon that builds a Metal engine
+       automatically; on an Intel Mac it will stop with an explanation.)" ;;
+    Linux) ;;
+    *) die "this installer is for Linux (on Windows, run it inside WSL2). $from_source" ;;
+  esac
   case $(uname -m) in x86_64|amd64) ;; *) die "prebuilt engines exist for x86-64 only. $from_source" ;; esac
   for tool in curl tar python3; do command -v "$tool" >/dev/null 2>&1 || die "missing $tool; install it and run this again"; done
   local libc; libc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')

@@ -14,7 +14,7 @@
 <p align="center">
   <a href="https://github.com/opensetlabs/openset-llm/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/opensetlabs/openset-llm?label=release&color=brightgreen"></a>
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-blue">
-  <img alt="Platform: Linux x86-64, AVX-512 or AVX2" src="https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20AVX--512%20or%20AVX2-lightgrey">
+  <img alt="Platform: Linux x86-64 (AVX-512 or AVX2), Apple Silicon (Metal)" src="https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20Apple%20Silicon%20(Metal)-lightgrey">
   <img alt="API: OpenAI-compatible" src="https://img.shields.io/badge/API-OpenAI--compatible-brightgreen">
   <img alt="GPU: none" src="https://img.shields.io/badge/GPU-none-black">
   <img alt="RAM: 8 GB" src="https://img.shields.io/badge/RAM-8%20GB-black">
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/opensetlabs/openset-llm/main/get.sh
 openset-llm
 ```
 
-<p align="center"><sub>Linux (or WSL2), an x86-64 CPU with AVX-512 (fastest) or AVX2, 8 GB of RAM. No clone and no compiler: it installs the engine already built, downloads the model (~7.3 GB), then opens a chat page. <a href="#quick-start">Details, Docker and building from source</a></sub></p>
+<p align="center"><sub>Linux (or WSL2), an x86-64 CPU with AVX-512 (fastest) or AVX2, 8 GB of RAM — or an Apple Silicon Mac, where the engine runs the model on the GPU (Metal). No clone and no compiler: it installs the engine already built, downloads the model (~7.3 GB), then opens a chat page. <a href="#quick-start">Details, Docker and building from source</a></sub></p>
 
 **New since launch** (0.3.0 to 0.3.5, [release notes](https://github.com/opensetlabs/openset-llm/releases) · [changelog](CHANGELOG.md)):
 
@@ -61,7 +61,7 @@ runs is 5.95 GB.
 The race above in full: [▶ 45 s video](demo/race.mp4).
 
 **Contents:** [Quick start](#quick-start) · [Numbers](#numbers) · [Which CPUs](#which-cpus-get-the-fast-path) ·
-[Memory](#memory-budget-8-gb-machine) · [What is inside](#what-is-inside) · [Several requests at once](#several-requests-at-once---multi) ·
+[Memory](#memory-budget-8-gb-machine) · [Apple Silicon](#apple-silicon-m1-m5) · [What is inside](#what-is-inside) · [Several requests at once](#several-requests-at-once---multi) ·
 [Run it locally](#run-it-locally) · [In the cloud](#in-the-cloud) · [Limits](#limits) · [Reproduce](#reproduce) ·
 [Contributing](#contributing) · [Licence](#licence)
 
@@ -244,7 +244,8 @@ tg128 box medians, Ice Lake: openset-llm 9.6–10.8, ik_llama `-rtr 1` 4.4–4.7
 
 `./install.sh --check` prints the path your machine will get. The build picks it at compile time (default, `-march=native`)
 or at start-up (`--portable`, one binary for all x86-64). A CPU without AVX-512 runs on the 256-bit kernels (AVX2, with
-AVX-VNNI where the CPU has it); one without AVX2 still runs, on the fork's own kernel.
+AVX-VNNI where the CPU has it); one without AVX2 still runs, on the fork's own kernel. Apple Silicon does not use these
+kernels at all: it runs the model on the GPU through Metal ([below](#apple-silicon-m1-m5)).
 
 | CPU | ISA | Path | Status |
 |---|---|---|---|
@@ -257,7 +258,7 @@ AVX-VNNI where the CPU has it); one without AVX2 still runs, on the fork's own k
 | Intel Core 12th gen and newer (Alder / Raptor / Meteor / Arrow Lake) | AVX2 + AVX-VNNI | 256-bit kernels, VNNI dot product | not measured on such a CPU; the kernels were checked bit-exact, and the engine gave the same reply, under an emulated Alder Lake |
 | Intel Core before 12th gen without AVX-512, AMD Zen 1 to 3 (Ryzen 1000–5000, EPYC 7001–7003) | AVX2 | 256-bit kernels | **measured on Ice Lake server VMs with AVX-512 disabled** ([table](#cpus-without-avx-512)): 6.1–7.7 tok/s plain decoding, 3.5× the fork's own kernel on the same box, 0.7× of the AVX-512 path |
 | ARM64 Linux (Graviton, Ampere, Raspberry Pi 5) | NEON | fallback: fork's kernel | builds; untested |
-| Apple Silicon | — | not supported by `install.sh`: use PrismML's Metal build | — |
+| Apple Silicon (M1–M5, arm64 macOS) | NEON + Metal GPU | Metal (the fork's own kernels; our x86 kernels are skipped) | **supported** ([instructions](#apple-silicon-m1-m5)): builds on the Mac in ~3–5 min, needs Xcode Command Line Tools |
 
 ### CPUs without AVX-512
 
@@ -327,6 +328,51 @@ emulator ran them, for correctness). If you run it on such a machine, please pos
 - Measurements on real AVX2-only desktop and laptop chips come next, and we will publish the numbers here.
 - Phones are the next target we are working on.
 
+## Apple Silicon (M1–M5)
+
+On an Apple Silicon Mac, `install.sh` builds the engine **with Metal**, and the model runs on the GPU: all layers offloaded,
+the weights and the KV cache in unified memory, the CPU left for everything else. The AVX-512 / AVX2 kernels in
+[`kernels/`](kernels) are x86-only and are not selected; the Metal kernels come from PrismML's fork, which is where this
+project's patches sit.
+
+```sh
+xcode-select --install                              # once: the Metal compiler (skip if already installed)
+git clone https://github.com/opensetlabs/openset-llm && cd openset-llm
+./install.sh --check                                # "SoC: Apple M5 · macOS 26.x", "Path: Metal GPU"
+./start                                             # build (3–5 min), download the model, open http://127.0.0.1:8080
+```
+
+Or `./install.sh` then `./serve` for the server only, as on Linux. `get.sh` (the one-command installer) is Linux-only:
+a Metal engine links against the Metal compiler and the macOS SDK of the machine it runs on, so it is built there.
+
+**What you get.** A 27B model in **~4.3 GB of unified memory** (the GPU holds the weights; nothing is repacked and no
+second copy is made) with a 16k context by default. Our x86 speed-ups — speculation (MTP), `--multi`, resume, the
+ternary and attention kernels — are CPU-side patches and **do not apply on the GPU**: on a Mac you get the fork's Metal
+engine, which is much faster than any CPU path on the same machine. Speculation is therefore **off** on the GPU build
+(its draft head was grafted for the CPU kernels); `./serve --spec` turns it on if you want to try it.
+
+| | On the Mac (Metal) | x86 CPU build |
+|---|---|---|
+| Where it runs | GPU (Metal), all layers | CPU, AVX-512 or AVX2 kernels |
+| Memory for the model | ~4.3 GB of unified memory | ~7 GB (repacked) + page cache |
+| Default context | 16384 (`--ctx` sets another) | 4096 |
+| `--spec` (speculation) | off; `--spec` tries it | on by default |
+| `--multi` / resume / `--kv8` | not used (x86-only patches) | yes |
+| Build needs | Xcode Command Line Tools, ~3–5 min | build-essential, cmake, ninja |
+
+`./serve` reports the flags that only the x86 kernels act on (`--kv8`, `--kv6`, `--kv5`, `--fl128`) as notes and
+ignores them; it puts every layer on the GPU (`-ngl 99`) and passes any other `llama-server` flag through after `--`.
+The context is `--ctx` (16384 by default; 16384 × 63 layers of f16 KV is ~4.3 GB more on top of the weights). For
+an 8–16 GB Mac that is short on room, keep part of the model in system memory instead:
+
+```sh
+./serve -- --n-gpu-layers 40      # first 40 layers on the GPU, the rest on the CPU (slow but fits)
+```
+
+**Not measured here.** There is no Apple Silicon machine in the project's test kit, so this path is *supported but
+unmeasured*: it builds and starts, and the speed you get is what PrismML's Metal engine gives on your chip. If you run
+it on an M-series Mac, the block `bash bench/quick.sh` prints is welcome as a "Measurement on my machine" issue.
+
 ## Memory budget (8 GB machine)
 
 | What | Size |
@@ -336,6 +382,7 @@ emulator ran them, for correctness). If you run it on such a machine, please pos
 | Server resident set, default settings, **4k context** | RssAnon 6.99 GiB idle, **7.22 GiB after a ~4k-token prompt**; MemAvailable **≥ 0.19 GiB** (2026-11-11) |
 | `--ctx 8192` (`serve` switches to plain decoding there on < 12 GB) | RssAnon **6.45 GiB** after an 8k-token prompt; MemAvailable **0.96 GiB** (2026-11-10) |
 | Peak RSS during a 512-token prefill | 7.89 GB |
+| **Apple Silicon (Metal), the same model** | ~4.3 GB of unified memory, 16k context included; the CPU build's ~7 GB figure does not apply |
 
 - **Context: 4,096 tokens by default** on purpose: a full 4k context with speculation leaves ~0.2 GB free on an 8 GB
   machine. With `--ctx` above 4096 on a machine (or container limit) under 12 GB, `serve` turns speculation off by
@@ -343,6 +390,8 @@ emulator ran them, for correctness). If you run it on such a machine, please pos
   `--ctx 16384` then runs plain decoding with ~0.45 GB free (measured). With 16 GB, speculation stays on to 32k.
 - **Longer context on 8 GB (experimental, opt-in):** a smaller attention cache leaves room for more context and
   keeps speculation on further. Pick one flag; none of them is exact, and `--kv6` / `--kv5` need AVX-512.
+
+    (Apple Silicon: `--ctx` is the only one of these knobs; those caches are read by the AVX-512 attention kernel.)
 
   | `./serve` flag | attention cache vs default | speculation stays on to | plain decoding to | WikiText PPL (default 7.5702) | GSM8K-40 / coding pass@1 (default 39 / 83.1 %) |
   |---|---|---|---|---|---|
@@ -478,9 +527,16 @@ memory=10GB
 Then, in the Ubuntu shell, run the Linux one-liner above. Clone into your Linux home (`~`), not `/mnt/c`: reading the
 model through `/mnt/c` is much slower. Most laptop CPUs (Intel 12th gen and newer) have no AVX-512 and get the 256-bit kernels.
 
-**Mac.** Our kernels are x86 only (AVX-512 and AVX2). On Apple Silicon, use PrismML's own build of their fork with Metal
-([PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp)), which is much faster there than any CPU path.
-Intel Macs are not supported by `install.sh`.
+**Mac (Apple Silicon).** Supported: `install.sh` builds a Metal engine on the Mac and the 27B model then runs on the GPU,
+about 4.3 GB of your unified memory. Xcode Command Line Tools are required (`xcode-select --install`). The one-command
+`get.sh` installer is Linux-only; on a Mac, clone and start:
+
+```sh
+git clone https://github.com/opensetlabs/openset-llm && cd openset-llm && ./start
+```
+
+Details, defaults and what differs from the x86 build: [Apple Silicon](#apple-silicon-m1-m5). Intel Macs are not
+supported (the kernels need AVX-512 or AVX2 on Linux).
 
 **Test it** (any of the above):
 
@@ -506,6 +562,9 @@ To keep the server running in the background as a systemd service, see [docs/dep
 
 ## Limits
 
+- **Apple Silicon is the GPU path, not the fast path.** On an M-series Mac the model runs through Metal: the 8 GB memory
+  figures above do not apply (the GPU holds the weights), and none of the x86 CPU speed-ups (speculation, `--multi`,
+  resume) are used. Measured numbers for this path are the engine's (PrismML's Metal build), not ours.
 - **Hardware:** the fast path needs x86 with AVX-512 VNNI + VBMI (table above). Measured on Intel Ice Lake, AMD Zen 4
   and Zen 5. The AVX2 path was measured on Ice Lake server VMs with AVX-512 disabled, and its AVX-VNNI variant was
   checked under an emulator ([CPUs without AVX-512](#cpus-without-avx-512)). The 8 vCPU of our Ice Lake test boxes behave like 8 physical cores; a typical cloud 8 vCPU (AWS / GCP / Azure) is 4 cores, so
